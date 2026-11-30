@@ -52,6 +52,8 @@
 
                     <TextBlock Text="API base URL" Style="{StaticResource Label}" />
                     <TextBox Text="{Binding Settings.ApiBaseUrl, UpdateSourceTrigger=LostFocus}" Padding="4" />
+                    <TextBlock Text="{Binding ApiBaseUrlWarning}" Style="{StaticResource Hint}" Foreground="#FFC0392B"
+                               Visibility="{Binding ApiBaseUrlWarning, Converter={StaticResource HasContentToVisibility}}" />
                     <TextBlock Style="{StaticResource Hint}" Text="Leave as https://api.openai.com/v1 unless you use a compatible proxy. To use another AI provider for answers, see the Assistant tab." />
                 </StackPanel>
             </ScrollViewer>
@@ -79,6 +81,8 @@
 
                         <TextBlock Text="Address" Style="{StaticResource Label}" />
                         <TextBox Text="{Binding Settings.AssistantBaseUrl, UpdateSourceTrigger=LostFocus}" Padding="4" />
+                        <TextBlock Text="{Binding AssistantBaseUrlWarning}" Style="{StaticResource Hint}" Foreground="#FFC0392B"
+                                   Visibility="{Binding AssistantBaseUrlWarning, Converter={StaticResource HasContentToVisibility}}" />
                         <TextBlock Text="{Binding BaseUrlHint}" Style="{StaticResource Hint}" />
                     </StackPanel>
 

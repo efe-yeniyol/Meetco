@@ -45,6 +45,12 @@ final class MeetingSessionController {
     @ObservationIgnored private var consumerTasks: [AudioSourceKind: Task<Void, Never>] = [:]
     @ObservationIgnored private var idleFlushTask: Task<Void, Never>?
     @ObservationIgnored private var systemRestartAttempts = 0
+    /// When system audio last (re)started, so a long meeting gets fresh reconnect attempts.
+    @ObservationIgnored private var systemStartedAt: Date?
+    /// Start of a stopped session whose archive is not written yet (Stop waits for the last transcripts).
+    @ObservationIgnored private var unsavedSessionStart: Date?
+    /// Interruptions more than this long after a successful (re)start reset the reconnect attempts.
+    nonisolated static let systemRestartResetInterval: TimeInterval = 60
 
     init(
         settings: SettingsStore,
@@ -115,6 +121,12 @@ final class MeetingSessionController {
 
     /// Synchronous best-effort teardown used at app termination.
     func shutdown() {
+        // Quitting while listening must not lose the transcript: save what has been transcribed so far.
+        if settings.saveTranscriptsLocally, let sessionStart = unsavedSessionStart ?? (state != .idle ? startedAt : nil) {
+            unsavedSessionStart = nil
+            startedAt = nil
+            saveArchive(startedAt: sessionStart)
+        }
         consumerTasks.values.forEach { $0.cancel() }
         idleFlushTask?.cancel()
         liveTranscription?.closeAll()
@@ -183,6 +195,7 @@ final class MeetingSessionController {
                     Task { @MainActor in self?.handleSystemInterruption(error) }
                 })
                 attach(stream, source: .system, configuration: configuration)
+                systemStartedAt = Date()
             } catch {
                 problems.append(error.localizedDescription)
             }
@@ -219,8 +232,18 @@ final class MeetingSessionController {
         consumerTasks.values.forEach { $0.cancel() }
         consumerTasks.removeAll()
         processors.removeAll()
-        // Utterances still waiting on a live transcript fall back to a file upload.
-        liveTranscription?.closeAll()
+        // Let the last utterances get their live transcript before closing, or they would be uploaded
+        // again as files. Bounded by the live timeout; anything later falls back to a file upload anyway.
+        if let liveTranscription {
+            let closing = liveTranscription.openSessions()
+            if !closing.isEmpty {
+                let transcription = self.transcription
+                Task {
+                    await transcription.waitUntilIdle(timeout: LiveFirstTranscriptionService.defaultLiveTimeout)
+                    liveTranscription.close(closing)
+                }
+            }
+        }
         activeSources.removeAll()
         systemLevel = 0
         microphoneLevel = 0
@@ -231,8 +254,13 @@ final class MeetingSessionController {
             startedAt = nil
             activeMode = nil
             if settings.saveTranscriptsLocally, let sessionStart {
+                unsavedSessionStart = sessionStart
                 await transcription.waitUntilIdle(timeout: 15)
-                saveArchive(startedAt: sessionStart)
+                // nil when quitting saved it meanwhile.
+                if unsavedSessionStart == sessionStart {
+                    unsavedSessionStart = nil
+                    saveArchive(startedAt: sessionStart)
+                }
             }
         }
         Log.audio.info("Listening stopped")
@@ -322,6 +350,13 @@ final class MeetingSessionController {
         }
     }
 
+    /// Reconnect attempts so far, reset when capture ran fine for a while since the last (re)start;
+    /// quick repeated failures still give up after three attempts.
+    nonisolated static func restartAttempts(_ attempts: Int, lastStart: Date?, now: Date) -> Int {
+        guard let lastStart, now.timeIntervalSince(lastStart) > systemRestartResetInterval else { return attempts }
+        return 0
+    }
+
     private func handleSystemInterruption(_ error: Error) {
         guard state == .listening else { return }
         activeSources.remove(.system)
@@ -332,6 +367,7 @@ final class MeetingSessionController {
             warningMessage = "System audio capture was stopped from the macOS menu bar. Stop and start listening to resume."
             return
         }
+        systemRestartAttempts = Self.restartAttempts(systemRestartAttempts, lastStart: systemStartedAt, now: Date())
         guard systemRestartAttempts < 3 else {
             warningMessage = "System audio capture was interrupted: \(error.localizedDescription)"
             return
@@ -345,7 +381,13 @@ final class MeetingSessionController {
                 let stream = try await systemCapture.start(onInterruption: { [weak self] error in
                     Task { @MainActor in self?.handleSystemInterruption(error) }
                 })
+                // The user may have stopped while capture was starting: don't leave it running.
+                guard state == .listening else {
+                    await systemCapture.stop()
+                    return
+                }
                 attach(stream, source: .system, configuration: settings.latencyProfile.chunkerConfiguration)
+                systemStartedAt = Date()
                 warningMessage = nil
             } catch {
                 warningMessage = error.localizedDescription

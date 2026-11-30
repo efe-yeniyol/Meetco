@@ -51,11 +51,17 @@ public static class RealtimeWire
         public sealed record Delta(string ItemId, string Text) : ServerEvent;
         public sealed record Completed(string ItemId, string Transcript) : ServerEvent;
         public sealed record Failed(string ItemId, string Message) : ServerEvent;
-        public sealed record Error(string Message) : ServerEvent;
+        /// <param name="EventId">The client event that caused the error, when the server names it.</param>
+        public sealed record Error(string Message, string? EventId = null) : ServerEvent;
         public sealed record Other : ServerEvent;
     }
 
-    public const string Commit = """{"type":"input_audio_buffer.commit"}""";
+    /// <summary>input_audio_buffer.commit with an event_id, so an error caused by this commit can be traced back to it.</summary>
+    public static string Commit(string eventId) =>
+        new JsonObject { ["event_id"] = eventId, ["type"] = "input_audio_buffer.commit" }.ToJsonString(Json.Options);
+
+    public static string NewCommitEventId() => "commit_" + Guid.NewGuid().ToString("N");
+
     public const string Clear = """{"type":"input_audio_buffer.clear"}""";
 
     /// <summary>https://api.openai.com/v1 → wss://api.openai.com/v1/realtime?intent=transcription</summary>
@@ -129,7 +135,7 @@ public static class RealtimeWire
                 => new ServerEvent.Completed(itemId, StringValue(json["transcript"]) ?? ""),
             "conversation.item.input_audio_transcription.failed" when itemId is not null
                 => new ServerEvent.Failed(itemId, ErrorMessage(json)),
-            "error" => new ServerEvent.Error(ErrorMessage(json)),
+            "error" => new ServerEvent.Error(ErrorMessage(json), (json["error"] as JsonObject)?["event_id"] is { } eventId ? StringValue(eventId) : null),
             _ => new ServerEvent.Other(),
         };
     }

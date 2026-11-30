@@ -64,8 +64,115 @@ namespace Meetco.Core.Transcription
             return file.Exists && file.Length == WhisperModelInfo.For(size).Bytes;
         }
 
-        /// <summary>Downloads the model to a temporary file, verifies its SHA-256 and moves it into place.</summary>
+        /// <summary>One transfer of a model, shared by every window that asked for it.</summary>
+        private sealed class SharedDownload
+        {
+            public readonly CancellationTokenSource Cancel = new();
+            public readonly List<IProgress<double>> Listeners = [];
+            public Task Task = Task.CompletedTask;
+            public int Waiters;
+            public bool Finished;
+        }
+
+        private readonly object _gate = new();
+        private readonly Dictionary<WhisperModelSize, SharedDownload> _downloads = [];
+
+        /// <summary>
+        /// Downloads the model, or joins the download already running for it (two windows must never
+        /// write the same temporary file). Canceling stops waiting; the transfer itself stops once
+        /// no caller waits for it any more.
+        /// </summary>
         public async Task DownloadAsync(WhisperModelSize size, IProgress<double>? progress, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (IsInstalled(size)) return;
+                SharedDownload? stopping = null;
+                SharedDownload download;
+                lock (_gate)
+                {
+                    if (_downloads.TryGetValue(size, out var existing) && existing.Cancel.IsCancellationRequested)
+                    {
+                        // Canceled and still cleaning up its temporary file: wait for it, then start anew.
+                        stopping = existing;
+                        download = existing;
+                    }
+                    else
+                    {
+                        if (existing is null)
+                        {
+                            existing = new SharedDownload();
+                            _downloads[size] = existing;
+                            var started = existing;
+                            started.Task = Task.Run(() => RunDownloadAsync(size, started));
+                        }
+                        download = existing;
+                        download.Waiters += 1;
+                        if (progress is not null) download.Listeners.Add(progress);
+                    }
+                }
+                if (stopping is not null)
+                {
+                    try
+                    {
+                        await stopping.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        // Its failure was reported to its own callers.
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    continue;
+                }
+                try
+                {
+                    await download.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        download.Waiters -= 1;
+                        if (progress is not null) download.Listeners.Remove(progress);
+                        if (download.Waiters == 0 && !download.Finished) download.Cancel.Cancel();
+                    }
+                }
+            }
+        }
+
+        private async Task RunDownloadAsync(WhisperModelSize size, SharedDownload download)
+        {
+            try
+            {
+                var progress = new ProgressFanOut(this, download);
+                await TransferAsync(size, progress, download.Cancel.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    // Removed only now, after the temporary file is gone, so a new download can't collide with it.
+                    download.Finished = true;
+                    _downloads.Remove(size);
+                    download.Cancel.Dispose();
+                }
+            }
+        }
+
+        /// <summary>Forwards progress to every caller currently waiting.</summary>
+        private sealed class ProgressFanOut(WhisperModelStore store, SharedDownload download) : IProgress<double>
+        {
+            public void Report(double value)
+            {
+                List<IProgress<double>> listeners;
+                lock (store._gate) listeners = [.. download.Listeners];
+                foreach (var listener in listeners) listener.Report(value);
+            }
+        }
+
+        /// <summary>Downloads the model to a temporary file, verifies its SHA-256 and moves it into place.</summary>
+        private async Task TransferAsync(WhisperModelSize size, IProgress<double>? progress, CancellationToken cancellationToken)
         {
             if (IsInstalled(size)) return;
             var model = WhisperModelInfo.For(size);

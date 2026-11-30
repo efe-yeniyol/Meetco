@@ -45,10 +45,11 @@ public sealed class WasapiAudioCaptureFactory : IAudioCaptureFactory
         var devices = new List<MicrophoneDevice>();
         try
         {
-            var enumerator = new MMDeviceEnumerator();
+            // COM objects: released right away instead of whenever the finalizer runs.
+            using var enumerator = new MMDeviceEnumerator();
             foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
             {
-                devices.Add(new MicrophoneDevice(device.ID, device.FriendlyName));
+                using (device) devices.Add(new MicrophoneDevice(device.ID, device.FriendlyName));
             }
         }
         catch (COMException error)
@@ -91,6 +92,7 @@ public sealed class WasapiAudioCapture : IAudioCapture, IMMNotificationClient
     private readonly object _gate = new();
     private IWaveIn? _capture;
     private MMDeviceEnumerator? _enumerator;
+    private MMDevice? _device;
     private AudioFormatConverter? _converter;
     private Action<float[]>? _onSamples;
     private Action<Exception?>? _onStopped;
@@ -122,6 +124,7 @@ public sealed class WasapiAudioCapture : IAudioCapture, IMMNotificationClient
             {
                 var device = FindMicrophone(_enumerator, _deviceId)
                     ?? throw new InvalidOperationException("No microphone was found.");
+                _device = device;
                 capture = new WasapiCapture(device, false, 100);
             }
 
@@ -211,6 +214,9 @@ public sealed class WasapiAudioCapture : IAudioCapture, IMMNotificationClient
                 Log.Notice("audio", $"{Kind} capture dispose: {error.Message}");
             }
         }
+        _device?.Dispose();
+        _device = null;
+        _enumerator?.Dispose();
         _enumerator = null;
     }
 
@@ -290,6 +296,7 @@ public sealed class WasapiAudioCapture : IAudioCapture, IMMNotificationClient
             {
                 var device = enumerator.GetDevice(deviceId);
                 if (device.State == DeviceState.Active) return device;
+                device.Dispose();
             }
             catch (COMException)
             {

@@ -58,6 +58,10 @@ final class LiveTranscriptionTests: XCTestCase {
         XCTAssertEqual((input["transcription"] as? [String: Any])?["languages"] as? [String], ["tr"])
         XCTAssertTrue(input["turn_detection"] is NSNull)
 
+        let commit = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(RealtimeTranscriptionWire.commit(eventID: "commit_x").utf8)) as? [String: Any])
+        XCTAssertEqual(commit["type"] as? String, "input_audio_buffer.commit")
+        XCTAssertEqual(commit["event_id"] as? String, "commit_x")
+
         let append = RealtimeTranscriptionWire.append([0, 1, -1])
         let audio = try XCTUnwrap((JSONSerialization.jsonObject(with: Data(append.utf8)) as? [String: Any])?["audio"] as? String)
         XCTAssertEqual(Data(base64Encoded: audio), Data([0x00, 0x00, 0xFF, 0x7F, 0x01, 0x80]))
@@ -69,7 +73,11 @@ final class LiveTranscriptionTests: XCTestCase {
             RealtimeTranscriptionWire.parse(#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","content_index":0,"transcript":"Merhaba"}"#),
             .completed(itemID: "a", transcript: "Merhaba")
         )
-        XCTAssertEqual(RealtimeTranscriptionWire.parse(#"{"type":"error","error":{"message":"bad"}}"#), .error("bad"))
+        XCTAssertEqual(RealtimeTranscriptionWire.parse(#"{"type":"error","error":{"message":"bad"}}"#), .error(message: "bad", eventID: nil))
+        XCTAssertEqual(
+            RealtimeTranscriptionWire.parse(#"{"type":"error","error":{"type":"invalid_request_error","message":"buffer too small","event_id":"commit_1"}}"#),
+            .error(message: "buffer too small", eventID: "commit_1")
+        )
         XCTAssertEqual(RealtimeTranscriptionWire.parse(#"{"type":"session.updated"}"#), .other)
     }
 

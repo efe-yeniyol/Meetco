@@ -8,6 +8,9 @@ namespace Meetco.Core.Assistant;
 /// <summary>Parses (and tolerates minor deviations in) the model's output.</summary>
 public static class ResponseParser
 {
+    /// <summary>Top-level fields of a memory response; at least one must be present.</summary>
+    private static readonly string[] MemoryKeys = ["participants", "facts", "summary", "user_name"];
+
     public static AssistantOutput Parse(string content, SuggestionKind kind)
     {
         if (string.IsNullOrWhiteSpace(content)) throw new AssistantException(AssistantErrorKind.EmptyResponse);
@@ -55,6 +58,9 @@ public static class ResponseParser
             }
             case SuggestionKind.Memory:
             {
+                // Any other JSON object (an error, an answer) must not be taken for an empty memory:
+                // it would wipe everything remembered so far.
+                if (!MemoryKeys.Any(json.ContainsKey)) throw new AssistantException(AssistantErrorKind.InvalidResponse, "missing memory fields");
                 var people = new List<MeetingParticipant>();
                 if (json["participants"] is JsonArray participants)
                 {

@@ -224,6 +224,13 @@ public sealed class SettingsViewModel : ObservableObject
         ? $"Default: {Provider.DefaultBaseUrl()}. Your API key is sent to this address."
         : $"Default: {Provider.DefaultBaseUrl()}. Your meeting transcript is sent to this address.";
 
+    /// <summary>Shown under a base URL field when the address can't be used and the default is used instead.</summary>
+    public string ApiBaseUrlWarning => BaseUrlWarning(Settings.ApiBaseUrl, OpenAIConfiguration.DefaultBaseUrl);
+    public string AssistantBaseUrlWarning => BaseUrlWarning(Settings.AssistantBaseUrl, Provider.DefaultBaseUrl());
+
+    private static string BaseUrlWarning(string raw, Uri fallback) =>
+        OpenAIConfiguration.BaseUrlProblem(raw) is { } problem ? $"{problem} — the default {fallback} will be used." : "";
+
     /// <summary>Presets plus the models the server reported.</summary>
     public IReadOnlyList<string> ProviderModelOptions =>
         Provider.ModelPresets().Select(m => m.Id).Concat(_serverModels).Distinct().ToList();
@@ -396,7 +403,7 @@ public sealed class SettingsViewModel : ObservableObject
                 ProviderTestResult = "";
                 RefreshProviderKeyStatus();
                 foreach (var name in new[] { nameof(ProviderIsOpenAI), nameof(ProviderUsesOwnKey), nameof(ProviderKeyLabel), nameof(ProviderHint),
-                             nameof(BaseUrlHint), nameof(ProviderModelOptions), nameof(ProviderModelNotes) })
+                             nameof(BaseUrlHint), nameof(AssistantBaseUrlWarning), nameof(ProviderModelOptions), nameof(ProviderModelNotes) })
                 {
                     OnPropertyChanged(name);
                 }
@@ -408,14 +415,27 @@ public sealed class SettingsViewModel : ObservableObject
             case nameof(AppSettings.WhisperModel):
                 RefreshWhisperStatus();
                 break;
+            case nameof(AppSettings.ApiBaseUrl):
+                OnPropertyChanged(nameof(ApiBaseUrlWarning));
+                OnPropertyChanged(nameof(AssistantBaseUrlWarning));
+                break;
+            case nameof(AppSettings.AssistantBaseUrl):
+            case nameof(AppSettings.ProviderBaseUrls):
+                OnPropertyChanged(nameof(AssistantBaseUrlWarning));
+                break;
         }
     }
 
     /// <summary>Onboarding can finish once speech can be transcribed: an OpenAI key, or on-device transcription.</summary>
     public bool CanGetStarted => HasKey || UsesOnDeviceTranscription;
 
-    /// <summary>Stops listening to settings changes when the window closes.</summary>
-    public void Detach() => Settings.PropertyChanged -= OnSettingsChanged;
+    /// <summary>Stops listening to settings changes when the window closes, and stops waiting for a download
+    /// (the transfer itself goes on while another window still waits for it).</summary>
+    public void Detach()
+    {
+        Settings.PropertyChanged -= OnSettingsChanged;
+        _download?.Cancel();
+    }
 
     // MARK: Privacy
 

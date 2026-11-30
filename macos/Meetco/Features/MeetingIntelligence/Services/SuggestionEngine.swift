@@ -404,7 +404,7 @@ final class SuggestionEngine {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                Log.assistant.error("Suggestion failed: \(error.localizedDescription, privacy: .public)")
+                Log.assistant.error("Suggestion failed: \(Log.kind(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 self.lastError = error.localizedDescription
             }
         }

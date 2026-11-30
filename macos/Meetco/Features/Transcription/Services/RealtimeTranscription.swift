@@ -40,11 +40,17 @@ enum RealtimeTranscriptionWire {
         case delta(itemID: String, text: String)
         case completed(itemID: String, transcript: String)
         case failed(itemID: String, message: String)
-        case error(String)
+        /// `eventID` is the client event that caused the error, when the server names one.
+        case error(message: String, eventID: String?)
         case other
     }
 
-    static let commit = #"{"type":"input_audio_buffer.commit"}"#
+    /// The commit carries an `event_id` so an `error` caused by it can be traced back to its utterance.
+    static func commit(eventID: String) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: ["type": "input_audio_buffer.commit", "event_id": eventID])) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
     static let clear = #"{"type":"input_audio_buffer.clear"}"#
 
     /// `https://api.openai.com/v1` → `wss://api.openai.com/v1/realtime?intent=transcription`
@@ -103,7 +109,7 @@ enum RealtimeTranscriptionWire {
             guard let itemID else { return .other }
             return .failed(itemID: itemID, message: errorMessage(object))
         case "error":
-            return .error(errorMessage(object))
+            return .error(message: errorMessage(object), eventID: (object["error"] as? [String: Any])?["event_id"] as? String)
         default:
             return .other
         }
@@ -111,6 +117,70 @@ enum RealtimeTranscriptionWire {
 
     private static func errorMessage(_ object: [String: Any]) -> String {
         (object["error"] as? [String: Any])?["message"] as? String ?? "Unknown error"
+    }
+}
+
+/// Matches committed utterances to the server's items and errors.
+struct RealtimeCommitTracker {
+    /// Chunks whose commit was sent, in order, waiting for the server to name their item.
+    private var awaitingItemID: [(chunkID: UUID, eventID: String)] = []
+    private var chunkForItem: [String: UUID] = [:]
+
+    var isEmpty: Bool { awaitingItemID.isEmpty && chunkForItem.isEmpty }
+
+    /// Records a commit about to be sent and returns its client `event_id`.
+    mutating func commitSent(_ chunkID: UUID) -> String {
+        let eventID = "commit_\(UUID().uuidString)"
+        awaitingItemID.append((chunkID, eventID))
+        return eventID
+    }
+
+    /// The server acknowledges commits in the order they were sent.
+    mutating func committed(itemID: String) {
+        guard !awaitingItemID.isEmpty else { return }
+        chunkForItem[itemID] = awaitingItemID.removeFirst().chunkID
+    }
+
+    mutating func chunk(forItem itemID: String) -> UUID? {
+        chunkForItem.removeValue(forKey: itemID)
+    }
+
+    /// The utterance whose commit caused an error, or nil when the error is about something else.
+    mutating func chunk(forErrorEvent eventID: String?) -> UUID? {
+        guard let eventID, let index = awaitingItemID.firstIndex(where: { $0.eventID == eventID }) else { return nil }
+        return awaitingItemID.remove(at: index).chunkID
+    }
+
+    /// Every utterance still waiting, e.g. when the connection is gone.
+    mutating func removeAll() -> [UUID] {
+        defer { awaitingItemID.removeAll(); chunkForItem.removeAll() }
+        return awaitingItemID.map(\.chunkID) + Array(chunkForItem.values)
+    }
+}
+
+/// Per-chunk entries that nobody may ever ask for again; old ones are dropped so long sessions don't grow.
+struct ExpiringChunkMap<Value> {
+    let lifetime: TimeInterval
+    let capacity: Int
+    private var entries: [UUID: (value: Value, added: Date)] = [:]
+
+    init(lifetime: TimeInterval = 300, capacity: Int = 200) {
+        self.lifetime = lifetime
+        self.capacity = capacity
+    }
+
+    var count: Int { entries.count }
+
+    mutating func insert(_ value: Value, for chunkID: UUID, now: Date = Date()) {
+        entries = entries.filter { now.timeIntervalSince($0.value.added) < lifetime }
+        entries[chunkID] = (value, now)
+        while entries.count > capacity, let oldest = entries.min(by: { $0.value.added < $1.value.added })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+    }
+
+    mutating func removeValue(forKey chunkID: UUID) -> Value? {
+        entries.removeValue(forKey: chunkID)?.value
     }
 }
 
@@ -172,12 +242,12 @@ private actor Core {
     private var hasUncommittedAudio = false
     private var upsampler = LinearUpsampler()
 
-    /// Chunks whose commit was sent, in order, waiting for the server to name their item.
-    private var awaitingItemID: [UUID] = []
-    private var chunkForItem: [String: UUID] = [:]
-    private var results: [UUID: Result<String, LiveTranscriptionError>] = [:]
+    private var commits = RealtimeCommitTracker()
+    /// Transcripts that arrived before anyone asked; a chunk that is never transcribed leaves its entry behind.
+    private var results = ExpiringChunkMap<Result<String, LiveTranscriptionError>>()
     private var waiters: [UUID: CheckedContinuation<String, Error>] = [:]
-    private var abandoned: Set<UUID> = []
+    /// Chunks whose waiter timed out; their late transcript is dropped.
+    private var abandoned = ExpiringChunkMap<Void>()
 
     private var failuresWithoutSuccess = 0
     private var reconnectTask: Task<Void, Never>?
@@ -235,9 +305,9 @@ private actor Core {
                 return
             }
             let connection = generation
-            awaitingItemID.append(chunkID)
+            let eventID = commits.commitSent(chunkID)
             do {
-                try await socket.send(.string(RealtimeTranscriptionWire.commit))
+                try await socket.send(.string(RealtimeTranscriptionWire.commit(eventID: eventID)))
             } catch {
                 connectionLost(connection, reason: error.localizedDescription)
             }
@@ -261,20 +331,21 @@ private actor Core {
         guard connection == generation else { return }
         switch RealtimeTranscriptionWire.parse(text) {
         case .committed(let itemID):
-            guard !awaitingItemID.isEmpty else { return }
-            chunkForItem[itemID] = awaitingItemID.removeFirst()
+            commits.committed(itemID: itemID)
         case .completed(let itemID, let transcript):
-            guard let chunkID = chunkForItem.removeValue(forKey: itemID) else { return }
+            guard let chunkID = commits.chunk(forItem: itemID) else { return }
             failuresWithoutSuccess = 0
             resolve(chunkID, .success(transcript))
         case .failed(let itemID, let message):
-            Log.transcription.error("Live transcription failed: \(message, privacy: .public)")
-            guard let chunkID = chunkForItem.removeValue(forKey: itemID) else { return }
+            Log.transcription.error("Live transcription failed: \(message, privacy: .private)")
+            guard let chunkID = commits.chunk(forItem: itemID) else { return }
             resolve(chunkID, .failure(.failed(message)))
             noteFailure()
-        case .error(let message):
-            Log.transcription.error("Live transcription error: \(message, privacy: .public)")
-            if !awaitingItemID.isEmpty { resolve(awaitingItemID.removeFirst(), .failure(.failed(message))) }
+        case .error(let message, let eventID):
+            Log.transcription.error("Live transcription error: \(message, privacy: .private)")
+            // Only an error caused by a commit fails that utterance; others (e.g. about an append) fail nothing.
+            guard let chunkID = commits.chunk(forErrorEvent: eventID) else { return }
+            resolve(chunkID, .failure(.failed(message)))
             noteFailure()
         case .delta, .other:
             break
@@ -396,26 +467,23 @@ private actor Core {
     // MARK: Results
 
     private func resolve(_ chunkID: UUID, _ result: Result<String, LiveTranscriptionError>) {
-        if abandoned.remove(chunkID) != nil { return }
+        if abandoned.removeValue(forKey: chunkID) != nil { return }
         if let waiter = waiters.removeValue(forKey: chunkID) {
             waiter.resume(with: result.mapError { $0 as Error })
         } else {
-            results[chunkID] = result
+            results.insert(result, for: chunkID)
         }
     }
 
     private func expire(_ chunkID: UUID) {
         guard let waiter = waiters.removeValue(forKey: chunkID) else { return }
-        abandoned.insert(chunkID)
+        abandoned.insert((), for: chunkID)
         waiter.resume(throwing: LiveTranscriptionError.timedOut)
     }
 
     /// Fails utterances that were committed on a connection that no longer exists.
     private func failPending() {
-        let pending = awaitingItemID + Array(chunkForItem.values)
-        awaitingItemID.removeAll()
-        chunkForItem.removeAll()
-        for chunkID in pending { resolve(chunkID, .failure(.unavailable)) }
+        for chunkID in commits.removeAll() { resolve(chunkID, .failure(.unavailable)) }
     }
 
     private func failEverything() {
@@ -447,6 +515,19 @@ final class LiveTranscriptionHub: @unchecked Sendable {
         lock.withLock { sessions[source] }
     }
 
+    /// The sessions open right now (to close them later with `close(_:)`).
+    func openSessions() -> [RealtimeTranscriptionSession] {
+        lock.withLock { Array(sessions.values) }
+    }
+
+    /// Closes these sessions, leaving any opened since (a new listening session) alone.
+    func close(_ closing: [RealtimeTranscriptionSession]) {
+        lock.withLock {
+            sessions = sessions.filter { entry in !closing.contains { $0 === entry.value } }
+        }
+        closing.forEach { $0.close() }
+    }
+
     func closeAll() {
         let closing = lock.withLock {
             defer { sessions.removeAll() }
@@ -461,7 +542,8 @@ struct LiveFirstTranscriptionService: TranscriptionServicing {
     let hub: LiveTranscriptionHub
     let file: any TranscriptionServicing
     /// How long to wait for the live transcript after the utterance ended.
-    var liveTimeout: TimeInterval = 3
+    static let defaultLiveTimeout: TimeInterval = 3
+    var liveTimeout: TimeInterval = defaultLiveTimeout
 
     func transcribe(_ chunk: AudioChunk, options: TranscriptionOptions) async throws -> TranscriptionResult {
         if ModelCatalog.isLiveTranscriptionModel(options.model), let session = hub.session(for: chunk.source) {
@@ -471,7 +553,7 @@ struct LiveFirstTranscriptionService: TranscriptionServicing {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                Log.transcription.notice("Live transcript unavailable (\(String(describing: error), privacy: .public)); uploading the audio instead")
+                Log.transcription.notice("Live transcript unavailable (\(Log.kind(error), privacy: .public)); uploading the audio instead")
             }
         }
         var fileOptions = options

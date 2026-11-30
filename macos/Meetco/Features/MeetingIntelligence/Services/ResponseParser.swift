@@ -43,6 +43,10 @@ enum ResponseParser {
             }
             if output.items.isEmpty { throw AssistantError.invalidResponse("no questions") }
         case .memory:
+            // An object without any memory field (an error or some other shape) must not replace the memory.
+            guard memoryKeys.contains(where: { json[$0] != nil }) else {
+                throw AssistantError.invalidResponse("missing memory fields")
+            }
             let people = (json["participants"] as? [Any] ?? []).compactMap { entry -> MeetingParticipant? in
                 guard let object = entry as? [String: Any], let name = string(object["name"]) else { return nil }
                 return MeetingParticipant(name: name, role: string(object["role"]), organization: string(object["organization"]), notes: string(object["notes"]))
@@ -56,6 +60,8 @@ enum ResponseParser {
         }
         return output
     }
+
+    static let memoryKeys = ["user_name", "participants", "facts", "summary"]
 
     /// Parses the plain-text answer format (see `PlainAnswer`).
     static func parsePlainAnswer(_ content: String, kind: Suggestion.Kind) throws -> AssistantOutput {
