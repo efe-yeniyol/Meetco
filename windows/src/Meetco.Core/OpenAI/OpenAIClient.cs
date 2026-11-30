@@ -77,6 +77,7 @@ public sealed class OpenAIClient : IOpenAIClient, IDisposable
         // A dropped connection can leave the stream silent forever: fail if no data arrives for a while.
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var idleTimeout = StreamIdleTimeout;
+        var parser = new ChatStreamParser();
         while (true)
         {
             string? line;
@@ -93,25 +94,11 @@ public sealed class OpenAIClient : IOpenAIClient, IDisposable
             {
                 throw OpenAIException.Network(error.Message);
             }
-            if (line is null) yield break;
-            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-            var payload = line[5..].Trim();
-            if (payload == "[DONE]") yield break;
-
-            ChatCompletionChunk? chunk;
-            try
-            {
-                chunk = JsonSerializer.Deserialize<ChatCompletionChunk>(payload, Json.Options);
-            }
-            catch (JsonException)
-            {
-                continue;
-            }
-            var choice = chunk?.Choices.FirstOrDefault();
-            if (choice?.Delta is not { } delta) continue;
-            if (!string.IsNullOrEmpty(delta.Refusal)) throw OpenAIException.Http(200, "Refused: " + delta.Refusal, "refusal");
-            if (!string.IsNullOrEmpty(delta.Content)) yield return delta.Content;
+            if (line is null) break;
+            if (parser.Consume(line) is { } content) yield return content;
+            if (parser.IsComplete) break;
         }
+        parser.Finish();
     }
 
     /// <summary>Opens a connection to the API host ahead of time so the first real request is faster.</summary>

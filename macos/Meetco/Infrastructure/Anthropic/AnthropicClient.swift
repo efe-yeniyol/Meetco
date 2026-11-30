@@ -92,6 +92,13 @@ private struct AnthropicStreamEvent: Decodable {
     struct Delta: Decodable {
         let type: String?
         let text: String?
+        /// Set on `message_delta`: why the model stopped (`end_turn`, `max_tokens`, …).
+        let stopReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type, text
+            case stopReason = "stop_reason"
+        }
     }
     struct ErrorBody: Decodable {
         let type: String?
@@ -211,27 +218,15 @@ final class AnthropicClient: AnthropicClientProtocol {
                     }
                     throw Self.httpError(http, data: data)
                 }
-                let decoder = JSONDecoder()
+                var parser = AnthropicStreamParser()
                 for try await line in bytes.lines {
-                    guard line.hasPrefix("data:") else { continue }
-                    let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    guard let event = try? decoder.decode(AnthropicStreamEvent.self, from: Data(payload.utf8)) else { continue }
-                    switch event.type {
-                    case "content_block_delta":
-                        if event.delta?.type == "text_delta", let text = event.delta?.text, !text.isEmpty {
-                            yieldedContent = true
-                            continuation.yield(text)
-                        }
-                    case "error":
-                        // e.g. overloaded_error mid-stream; retryable only if nothing was shown yet.
-                        let status = event.error?.type == "overloaded_error" ? 529 : 500
-                        throw OpenAIError.http(status: status, message: event.error?.message ?? "Stream error", code: event.error?.type, retryAfter: nil)
-                    case "message_stop":
-                        return
-                    default:
-                        continue
+                    if let text = try parser.consume(line) {
+                        yieldedContent = true
+                        continuation.yield(text)
                     }
+                    if parser.isComplete { break }
                 }
+                try parser.finish()
                 return
             } catch let error as OpenAIError where error.isRetryable && !yieldedContent && attempt < maxRetries {
                 attempt += 1
@@ -251,5 +246,47 @@ final class AnthropicClient: AnthropicClientProtocol {
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
         Log.network.error("HTTP \(http.statusCode) from Anthropic")
         return .http(status: http.statusCode, message: message, code: envelope?.error.type, retryAfter: retryAfter)
+    }
+}
+
+// MARK: - Stream parsing
+
+/// Parses the server-sent event lines of a Messages API stream. Kept free of networking so
+/// truncation and error handling can be tested directly.
+struct AnthropicStreamParser {
+    /// True once `message_stop` arrived; later lines are ignored.
+    private(set) var isComplete = false
+    private var stopReason: String?
+    private let decoder = JSONDecoder()
+
+    /// Returns the text delta carried by `line`, if any. Throws for `error` events.
+    mutating func consume(_ line: String) throws -> String? {
+        guard !isComplete, line.hasPrefix("data:") else { return nil }
+        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        guard let event = try? decoder.decode(AnthropicStreamEvent.self, from: Data(payload.utf8)) else { return nil }
+        switch event.type {
+        case "content_block_delta":
+            if event.delta?.type == "text_delta", let text = event.delta?.text, !text.isEmpty { return text }
+        case "message_delta":
+            if let reason = event.delta?.stopReason { stopReason = reason }
+        case "error":
+            // e.g. overloaded_error mid-stream; retryable only if nothing was shown yet.
+            let status = event.error?.type == "overloaded_error" ? 529 : 500
+            throw OpenAIError.http(status: status, message: event.error?.message ?? "Stream error", code: event.error?.type, retryAfter: nil)
+        case "message_stop":
+            isComplete = true
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// Call when the byte stream ends. Throws if the response stopped at the token limit or the
+    /// connection closed before `message_stop`.
+    func finish() throws {
+        if stopReason == "max_tokens" { throw OpenAIError.truncated }
+        guard isComplete else {
+            throw OpenAIError.network("The connection closed before the response was complete.")
+        }
     }
 }

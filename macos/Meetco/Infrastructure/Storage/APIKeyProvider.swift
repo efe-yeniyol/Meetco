@@ -2,27 +2,36 @@ import Foundation
 import Observation
 
 /// Thread-safe, in-memory cache in front of the Keychain so the key is read once per launch.
+/// A failed read (for example a locked keychain at login) is not cached: it is retried after
+/// `retryInterval`, so the app recovers without a relaunch and without hammering the Keychain.
 final class APIKeyProvider: @unchecked Sendable {
+    static let retryInterval: TimeInterval = 15
+
     private let store: APIKeyStoring
     private let lock = NSLock()
+    private let now: @Sendable () -> Date
     private var cached: String?
     private var loaded = false
+    private var retryAfter: Date?
 
-    init(store: APIKeyStoring) {
+    init(store: APIKeyStoring, now: @escaping @Sendable () -> Date = Date.init) {
         self.store = store
+        self.now = now
     }
 
     /// Returns the configured key, or nil. Never logs the value.
     func currentKey() -> String? {
         lock.withLock {
-            if !loaded {
+            if !loaded, retryAfter.map({ now() >= $0 }) ?? true {
                 do {
                     cached = try store.loadAPIKey()
+                    loaded = true
+                    retryAfter = nil
                 } catch {
                     Log.storage.error("Unable to read API key from Keychain: \(error.localizedDescription, privacy: .public)")
                     cached = nil
+                    retryAfter = now().addingTimeInterval(Self.retryInterval)
                 }
-                loaded = true
             }
             return cached
         }

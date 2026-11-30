@@ -346,6 +346,10 @@ final class SuggestionEngine {
         }
 
         let budget = (kind == .recap) ? 24_000 : 3_000
+        // The screenshot goes once, with the next request the user can see. Invisible probes never
+        // carry it, and it is taken now so overlapping or retried requests can't upload it again.
+        let screenContext = probe == nil ? pendingScreenContext : nil
+        if screenContext != nil { pendingScreenContext = nil }
         let request = AssistantRequest(
             kind: kind,
             focusQuestion: focusQuestion,
@@ -354,7 +358,7 @@ final class SuggestionEngine {
             meetingTopic: meetingTopic,
             preferences: settings.assistantPreferences,
             model: settings.assistantModel,
-            screenContext: pendingScreenContext,
+            screenContext: screenContext,
             previousAnswers: previousAnswers(excluding: replacing),
             provider: settings.assistantProvider,
             memory: memory?.current
@@ -372,11 +376,12 @@ final class SuggestionEngine {
         let draftID = replacing?.id ?? UUID()
         // A probe sends no question hint (the model finds the question itself) but shows the phrase once confirmed.
         let fallbackQuestion = focusQuestion ?? probe?.questionText
-        if streamsAnswer {
+        // A probe doesn't take the live draft here: it claims it in `updateDraft` once the model
+        // confirms a question, and only if no other answer is being written.
+        if streamsAnswer && probe == nil {
             draftRequestID = requestID
             // Show the question the moment it is heard, before the first word of the answer arrives.
-            // A probe shows nothing until the model confirms there is a question.
-            if probe == nil, let fallbackQuestion, !fallbackQuestion.isEmpty {
+            if let fallbackQuestion, !fallbackQuestion.isEmpty {
                 draft = Suggestion(id: draftID, kind: kind, question: fallbackQuestion, text: "",
                                    triggerSegmentID: triggerSegmentID, isAutomatic: automatic)
                 selectedSuggestionID = nil
@@ -394,7 +399,6 @@ final class SuggestionEngine {
                                       fallbackQuestion: fallbackQuestion, triggerSegmentID: triggerSegmentID, probe: probe)
                 }
                 try Task.checkCancellation()
-                if usedScreen { self.pendingScreenContext = nil }
                 self.accept(output, kind: kind, id: draftID, fallbackQuestion: fallbackQuestion, triggerSegmentID: triggerSegmentID, automatic: automatic, replacing: replacing, usedScreen: usedScreen)
             } catch is CancellationError {
                 return
@@ -425,12 +429,17 @@ final class SuggestionEngine {
         triggerSegmentID: UUID?,
         probe: AutomaticTrigger?
     ) {
-        guard draftRequestID == requestID else { return }
         // For automatic triggers, only show something once the model confirms there is a question.
         if automatic && partial.questionDetected != true { return }
-        if let probe, automaticRequest?.id == requestID, automaticRequest?.confirmed == false {
-            confirmProbe(probe, kind: kind, requestID: requestID)
+        if let probe {
+            guard automaticRequest?.id == requestID else { return }
+            if automaticRequest?.confirmed == false {
+                confirmProbe(probe, kind: kind, requestID: requestID)
+            }
+            // Never take over an answer that is already being written; this one then appears when done.
+            if draftRequestID == nil { draftRequestID = requestID }
         }
+        guard draftRequestID == requestID else { return }
         let question = partial.question.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackQuestion
         if draft == nil { selectedSuggestionID = nil }
         draft = Suggestion(

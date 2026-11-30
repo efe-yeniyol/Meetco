@@ -121,6 +121,7 @@ public sealed class AnthropicClient : IAnthropicClient, IDisposable
             using var reader = new StreamReader(stream, Encoding.UTF8);
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var yielded = false;
+            var parser = new AnthropicStreamParser();
             OpenAIException? retryable = null;
             while (true)
             {
@@ -138,37 +139,29 @@ public sealed class AnthropicClient : IAnthropicClient, IDisposable
                 {
                     throw OpenAIException.Network(error.Message);
                 }
-                if (line is null) yield break;
-                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-
-                StreamEvent? streamEvent;
+                if (line is null) break;
+                string? text;
                 try
                 {
-                    streamEvent = JsonSerializer.Deserialize<StreamEvent>(line[5..].Trim(), Json.Options);
+                    text = parser.Consume(line);
                 }
-                catch (JsonException)
+                catch (OpenAIException error) when (error.IsRetryable && !yielded && attempt < MaxRetries)
                 {
-                    continue;
+                    // e.g. overloaded_error mid-stream; retried only if nothing was shown yet.
+                    retryable = error;
+                    break;
                 }
-                if (streamEvent is null) continue;
-                if (streamEvent.Type == "content_block_delta" && streamEvent.Delta is { Type: "text_delta", Text: { Length: > 0 } text })
+                if (text is not null)
                 {
                     yielded = true;
                     yield return text;
                 }
-                else if (streamEvent.Type == "error")
-                {
-                    // e.g. overloaded_error mid-stream; retryable only if nothing was shown yet.
-                    var status = streamEvent.Error?.Type == "overloaded_error" ? 529 : 500;
-                    var error = OpenAIException.Http(status, streamEvent.Error?.Message ?? "Stream error", streamEvent.Error?.Type);
-                    if (yielded || attempt >= MaxRetries) throw error;
-                    retryable = error;
-                    break;
-                }
-                else if (streamEvent.Type == "message_stop")
-                {
-                    yield break;
-                }
+                if (parser.IsComplete) break;
+            }
+            if (retryable is null)
+            {
+                parser.Finish();
+                yield break;
             }
             attempt += 1;
             Log.Notice("network", $"Retrying Anthropic stream after {retryable?.Detail}");
@@ -257,19 +250,6 @@ public sealed class AnthropicClient : IAnthropicClient, IDisposable
         {
             return null;
         }
-    }
-
-    private sealed class StreamEvent
-    {
-        [JsonPropertyName("type")] public string Type { get; set; } = "";
-        [JsonPropertyName("delta")] public DeltaBody? Delta { get; set; }
-        [JsonPropertyName("error")] public ErrorBody? Error { get; set; }
-    }
-
-    private sealed class DeltaBody
-    {
-        [JsonPropertyName("type")] public string? Type { get; set; }
-        [JsonPropertyName("text")] public string? Text { get; set; }
     }
 
     private sealed class ErrorEnvelope
