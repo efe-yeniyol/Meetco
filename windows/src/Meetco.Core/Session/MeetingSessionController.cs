@@ -271,8 +271,10 @@ public sealed class MeetingSessionController : ObservableObject, IDisposable
             if (processor.Finish(DateTimeOffset.Now) is { } chunk) _transcription.Process(chunk);
         }
         _processors.Clear();
-        // Utterances still waiting on a live transcript fall back to a file upload.
-        _liveTranscription?.CloseAll();
+        // The utterance just flushed is still being transcribed live: close the connections once its
+        // transcript arrives (bounded), not now, or it would be uploaded a second time as a file.
+        // Not awaited, so Stop isn't held up.
+        _ = _liveTranscription?.CloseAllWhenSettledAsync();
         SystemLevel = 0;
         MicrophoneLevel = 0;
         OnPropertyChanged(nameof(ActiveSources));
@@ -342,6 +344,8 @@ public sealed class MeetingSessionController : ObservableObject, IDisposable
             {
                 _processors.Remove(capture.Kind);
                 _captures.Remove(capture.Kind);
+                // Attach opens the live connection before starting capture; nothing will stream to it now.
+                _liveTranscription?.Close(capture.Kind);
                 capture.Dispose();
             }
         }
@@ -440,7 +444,11 @@ public sealed class MeetingSessionController : ObservableObject, IDisposable
     private async void HandleSystemInterruption(Exception? error)
     {
         if (State != SessionState.Listening) return;
-        _processors.Remove(AudioSourceKind.System);
+        // Flush what was being said when the device went away, as a normal stop does.
+        if (_processors.Remove(AudioSourceKind.System, out var interrupted) && interrupted.Finish(DateTimeOffset.Now) is { } chunk)
+        {
+            _transcription.Process(chunk);
+        }
         if (_captures.Remove(AudioSourceKind.System, out var stopped)) stopped.Dispose();
         SystemLevel = 0;
         OnPropertyChanged(nameof(ActiveSources));

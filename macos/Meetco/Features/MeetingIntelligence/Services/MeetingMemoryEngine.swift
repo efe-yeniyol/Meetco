@@ -83,6 +83,11 @@ final class MeetingMemoryEngine {
         await task?.value
     }
 
+    /// An update that drops every person and fact the memory had is treated as a failed update.
+    nonisolated static func wipes(_ current: MeetingMemory, with update: MeetingMemory) -> Bool {
+        !current.isEmpty && update.participants.isEmpty && update.facts.isEmpty
+    }
+
     private func update(with pending: [TranscriptSegment]) {
         var lines: [TranscriptLine] = []
         var count = 0
@@ -110,14 +115,14 @@ final class MeetingMemoryEngine {
                 output = try await self.assistant.generate(request) { _ in }
             } catch {
                 if !(error is CancellationError) {
-                    Log.assistant.error("Meeting memory update failed: \(error.localizedDescription, privacy: .public)")
+                    Log.assistant.error("Meeting memory update failed: \(Log.kind(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 }
                 output = nil
             }
             guard generation == self.generation else { return }
             self.task = nil
             self.isUpdating = false
-            if let output, let memory = output.memory {
+            if let output, let memory = output.memory, !Self.wipes(self.memory, with: memory) {
                 self.memory = memory
                 self.processed.formUnion(ids)
                 self.lastUpdate = Date()
@@ -126,6 +131,7 @@ final class MeetingMemoryEngine {
                 // Lines that arrived during the update.
                 self.segmentAdded()
             } else {
+                if output?.memory != nil { Log.assistant.notice("Meeting memory update rejected: it would erase the memory") }
                 self.lastFailure = Date()
             }
         }

@@ -145,17 +145,29 @@ public sealed class MeetingMemoryEngine : ObservableObject
         {
             Log.Error("assistant", "Meeting memory update failed: " + error.Message);
         }
+        finally
+        {
+            running.Dispose();
+        }
         // Reset while this update was running: drop its result.
         if (_running != running) return;
         _running = null;
         IsUpdating = false;
-        if (output?.Memory is { } memory)
+        var memory = output?.Memory;
+        // A model that suddenly forgets everyone and everything is wrong, not the meeting:
+        // keep the old memory and retry these lines later, like any other failed update.
+        if (memory is not null && !HasContent(memory) && HasContent(Memory))
+        {
+            Log.Error("assistant", "Meeting memory update returned an empty memory; keeping the previous one");
+            memory = null;
+        }
+        if (memory is not null)
         {
             Memory = memory;
             _processed.UnionWith(ids);
             _lastUpdate = _now();
             _lastFailure = null;
-            if (!string.IsNullOrEmpty(output.MeetingTopic)) OnTopic?.Invoke(output.MeetingTopic);
+            if (output?.MeetingTopic is { Length: > 0 } topic) OnTopic?.Invoke(topic);
             // Lines that arrived during the update.
             SegmentAdded();
         }
@@ -164,4 +176,6 @@ public sealed class MeetingMemoryEngine : ObservableObject
             _lastFailure = _now();
         }
     }
+
+    private static bool HasContent(MeetingMemory memory) => memory.Participants.Count > 0 || memory.Facts.Count > 0;
 }

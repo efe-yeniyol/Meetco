@@ -45,7 +45,7 @@ final class TranscriptionCoordinator {
             } catch is CancellationError {
                 return
             } catch {
-                Log.transcription.error("Transcription failed: \(error.localizedDescription, privacy: .public)")
+                Log.transcription.error("Transcription failed: \(Log.kind(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 lastError = error.localizedDescription
             }
         }

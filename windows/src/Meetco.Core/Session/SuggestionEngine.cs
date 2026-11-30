@@ -244,7 +244,7 @@ public sealed class SuggestionEngine : ObservableObject
         // An answer is already being written: let it finish.
         if (_automaticRequest is { Confirmed: true }) return;
         if (_recentAutomaticQuestions.Any(previous => TextSimilarity.Jaccard(previous, segment.Text) >= DuplicateThreshold)) return;
-        _automatic?.Cancel();
+        Stop(ref _automatic);
         _automatic = Generate(SuggestionKind.Answer, triggerSegmentId: segment.Id, automatic: true,
             probe: new AutomaticTrigger(segment.Id, segment.Text, segment.EndedAt, _now()));
     }
@@ -254,13 +254,13 @@ public sealed class SuggestionEngine : ObservableObject
         var combined = last.QuestionText + " " + segment.Text;
         _lastAutomatic = new AutomaticTrigger(last.SegmentId, combined, segment.EndedAt, _now());
         var previous = Suggestions.FirstOrDefault(s => s.TriggerSegmentId == last.SegmentId);
-        _automatic?.Cancel();
+        Stop(ref _automatic);
         _automatic = Generate(SuggestionKind.Answer, combined, false, last.SegmentId, automatic: true, replacing: previous);
     }
 
     private void ScheduleAutomaticTrigger(bool endsWithQuestionMark)
     {
-        _debounce?.Cancel();
+        Stop(ref _debounce);
         var now = _now();
         var since = _pendingSince ?? now;
         var wait = endsWithQuestionMark ? QuestionMarkDebounce : DebounceInterval;
@@ -304,7 +304,7 @@ public sealed class SuggestionEngine : ObservableObject
         if (_recentAutomaticQuestions.Count > 12) _recentAutomaticQuestions.RemoveAt(0);
         _lastAutomatic = new AutomaticTrigger(question.Id, question.Text, question.EndedAt, _now());
 
-        _automatic?.Cancel();
+        Stop(ref _automatic);
         _automatic = Generate(SuggestionKind.Answer, question.Text, false, question.Id, automatic: true);
     }
 
@@ -356,9 +356,9 @@ public sealed class SuggestionEngine : ObservableObject
     /// <summary>Clears suggestions for a new session.</summary>
     public void Reset()
     {
-        _debounce?.Cancel();
-        _automatic?.Cancel();
-        foreach (var source in _manual.Values) source.Cancel();
+        Stop(ref _debounce);
+        Stop(ref _automatic);
+        foreach (var source in _manual.Values) Stop(source);
         _manual.Clear();
         _activeRequests.Clear();
         _pendingQuestion = null;
@@ -381,8 +381,21 @@ public sealed class SuggestionEngine : ObservableObject
 
     private void Manual(SuggestionKind kind, Func<CancellationTokenSource?> start)
     {
-        if (_manual.Remove(kind, out var previous)) previous.Cancel();
+        if (_manual.Remove(kind, out var previous)) Stop(previous);
         if (start() is { } source) _manual[kind] = source;
+    }
+
+    /// <summary>Cancels a request or timer and releases its source. Canceled first, so the request still sees the cancellation.</summary>
+    private static void Stop(CancellationTokenSource source)
+    {
+        source.Cancel();
+        source.Dispose();
+    }
+
+    private static void Stop(ref CancellationTokenSource? source)
+    {
+        if (source is not null) Stop(source);
+        source = null;
     }
 
     private CancellationTokenSource? Generate(

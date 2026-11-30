@@ -27,10 +27,16 @@ final class MicrophoneCaptureService: @unchecked Sendable {
     private var configurationObserver: NSObjectProtocol?
     private var deviceUID: String?
     private let restartQueue = DispatchQueue(label: "io.github.meetco.microphone-restart")
+    /// Serializes start/stop with device-change restarts (recursive: start() calls stop()).
+    private let lifecycle = NSRecursiveLock()
+    /// Bumped by start()/stop(), so a restart scheduled before them does nothing.
+    private var generation = 0
 
     /// Starts capture and returns a stream of 16 kHz mono samples.
     /// - Parameter deviceUID: Core Audio UID of the input device, or nil for the system default.
     func start(deviceUID: String?) throws -> AsyncStream<[Float]> {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         stop()
         let (stream, continuation) = AsyncStream.makeStream(of: [Float].self, bufferingPolicy: .bufferingNewest(512))
         lock.withLock {
@@ -48,6 +54,9 @@ final class MicrophoneCaptureService: @unchecked Sendable {
     }
 
     func stop() {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        lock.withLock { generation += 1 }
         teardownEngine()
         let continuation = lock.withLock { () -> AsyncStream<[Float]>.Continuation? in
             let current = self.continuation
@@ -107,10 +116,13 @@ final class MicrophoneCaptureService: @unchecked Sendable {
     }
 
     private func scheduleRestart() {
+        let scheduled = lock.withLock { generation }
         restartQueue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
-            let isActive = self.lock.withLock { self.continuation != nil }
-            guard isActive else { return }
+            self.lifecycle.lock()
+            defer { self.lifecycle.unlock() }
+            let isCurrent = self.lock.withLock { self.continuation != nil && self.generation == scheduled }
+            guard isCurrent else { return }
             Log.audio.notice("Audio configuration changed; restarting microphone")
             self.teardownEngine()
             do {

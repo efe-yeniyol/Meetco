@@ -19,7 +19,14 @@ namespace Meetco.Core.Transcription;
 /// </summary>
 public sealed class RealtimeTranscriptionSession : ILiveAudioSink
 {
-    private sealed record LiveResult(string? Text, LiveTranscriptionException? Error);
+    private sealed record LiveResult(string? Text, LiveTranscriptionException? Error)
+    {
+        public long StoredAt { get; } = Environment.TickCount64;
+    }
+
+    /// <summary>Results nobody asked for (and abandoned utterances) are dropped after this long, or beyond this many.</summary>
+    internal const long StaleAfterMilliseconds = 120_000;
+    internal const int MaxStored = 64;
 
     private readonly AudioSourceKind _source;
     private readonly string _model;
@@ -28,6 +35,8 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
     private readonly Func<OpenAIConfiguration> _configuration;
     private readonly Channel<LiveAudioEvent> _events = Channel.CreateUnbounded<LiveAudioEvent>(new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _lifetime = new();
+    /// <summary>Token of <see cref="_lifetime"/>, kept so it stays readable after the source is disposed.</summary>
+    private readonly CancellationToken _stopping;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly object _gate = new();
 
@@ -46,9 +55,14 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
     /// <summary>Chunks whose commit was sent, in order, waiting for the server to name their item.</summary>
     private readonly Queue<Guid> _awaitingItemId = new();
     private readonly Dictionary<string, Guid> _chunkForItem = [];
+    /// <summary>event_id of each commit still waiting for its item, so a server error can name the utterance it belongs to.</summary>
+    private readonly Dictionary<string, Guid> _chunkForCommitEvent = [];
     private readonly Dictionary<Guid, LiveResult> _results = [];
     private readonly Dictionary<Guid, TaskCompletionSource<string>> _waiters = [];
-    private readonly HashSet<Guid> _abandoned = [];
+    /// <summary>Utterances whose waiter timed out, with when (tick count): their late result is dropped.</summary>
+    private readonly Dictionary<Guid, long> _abandoned = [];
+    /// <summary>Commits sent to this session that have neither a transcript nor a failure yet.</summary>
+    private readonly HashSet<Guid> _unresolved = [];
     private int _failuresWithoutSuccess;
 
     public RealtimeTranscriptionSession(AudioSourceKind source, string model, string? languageCode, ApiKeyProvider keyProvider, Func<OpenAIConfiguration> configuration)
@@ -58,10 +72,45 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         _languageCode = languageCode;
         _keyProvider = keyProvider;
         _configuration = configuration;
+        _stopping = _lifetime.Token;
         _ = Task.Run(RunAsync);
     }
 
-    public void Send(LiveAudioEvent audioEvent) => _events.Writer.TryWrite(audioEvent);
+    public void Send(LiveAudioEvent audioEvent)
+    {
+        if (!_events.Writer.TryWrite(audioEvent) || audioEvent is not LiveAudioEvent.Commit commit) return;
+        lock (_gate)
+        {
+            if (!_isClosed) _unresolved.Add(commit.ChunkId);
+        }
+    }
+
+    /// <summary>
+    /// Waits (bounded) until every committed utterance has its transcript or has failed, so closing
+    /// right after the last utterance doesn't turn its live transcript into a second upload.
+    /// </summary>
+    public async Task WaitUntilSettledAsync(TimeSpan timeout)
+    {
+        var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        while (true)
+        {
+            lock (_gate)
+            {
+                if (_isClosed || _isDisabled || (_waiters.Count == 0 && _unresolved.Count == 0)) return;
+            }
+            if (Environment.TickCount64 >= deadline) return;
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Stored results and abandoned utterances (tests).</summary>
+    internal (int Results, int Abandoned) StoredCounts
+    {
+        get
+        {
+            lock (_gate) return (_results.Count, _abandoned.Count);
+        }
+    }
 
     public void Close() => _events.Writer.TryComplete();
 
@@ -117,6 +166,9 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
             FailEverything();
         }
         _lifetime.Cancel();
+        // Canceled first, so late users of the token (receive loop, reconnect timer) just stop.
+        _lifetime.Dispose();
+        _sendLock.Dispose();
     }
 
     // MARK: Client events
@@ -156,6 +208,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
             {
                 ClientWebSocket socket;
                 int connection;
+                string eventId;
                 lock (_gate)
                 {
                     if (!_isReady || _skipUntilBoundary || !_hasUncommittedAudio || _socket is null)
@@ -166,11 +219,13 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
                     }
                     socket = _socket;
                     connection = _generation;
+                    eventId = RealtimeWire.NewCommitEventId();
                     _awaitingItemId.Enqueue(commit.ChunkId);
+                    _chunkForCommitEvent[eventId] = commit.ChunkId;
                 }
                 try
                 {
-                    await SendAsync(socket, RealtimeWire.Commit).ConfigureAwait(false);
+                    await SendAsync(socket, RealtimeWire.Commit(eventId)).ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
@@ -229,7 +284,9 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
             {
                 case RealtimeWire.ServerEvent.Committed committed:
                     if (_awaitingItemId.Count == 0) return;
-                    _chunkForItem[committed.ItemId] = _awaitingItemId.Dequeue();
+                    var committedChunk = _awaitingItemId.Dequeue();
+                    _chunkForItem[committed.ItemId] = committedChunk;
+                    foreach (var entry in _chunkForCommitEvent.Where(e => e.Value == committedChunk).ToList()) _chunkForCommitEvent.Remove(entry.Key);
                     break;
                 case RealtimeWire.ServerEvent.Completed completed:
                     if (!_chunkForItem.Remove(completed.ItemId, out var completedChunk)) return;
@@ -244,10 +301,13 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
                     break;
                 case RealtimeWire.ServerEvent.Error error:
                     Log.Error("transcription", "Live transcription error: " + error.Message);
-                    if (_awaitingItemId.Count > 0)
-                    {
-                        Resolve(_awaitingItemId.Dequeue(), new LiveResult(null, new LiveTranscriptionException(LiveTranscriptionFailure.Failed, error.Message)));
-                    }
+                    // Only an error that names one of our commits fails an utterance; any other error
+                    // (e.g. about an append) must not be blamed on whichever utterance waits longest.
+                    if (error.EventId is null || !_chunkForCommitEvent.Remove(error.EventId, out var erroredChunk)) return;
+                    var stillAwaiting = _awaitingItemId.Where(id => id != erroredChunk).ToList();
+                    _awaitingItemId.Clear();
+                    foreach (var id in stillAwaiting) _awaitingItemId.Enqueue(id);
+                    Resolve(erroredChunk, new LiveResult(null, new LiveTranscriptionException(LiveTranscriptionFailure.Failed, error.Message)));
                     NoteFailure();
                     break;
             }
@@ -292,7 +352,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
 
         try
         {
-            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping))
             {
                 timeout.CancelAfter(TimeSpan.FromSeconds(8));
                 await socket.ConnectAsync(url, timeout.Token).ConfigureAwait(false);
@@ -320,7 +380,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         {
             while (true)
             {
-                var result = await socket.ReceiveAsync(buffer, _lifetime.Token).ConfigureAwait(false);
+                var result = await socket.ReceiveAsync(buffer, _stopping).ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     ConnectionLost(connection, result.CloseStatusDescription ?? "closed by server");
@@ -342,14 +402,21 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
     private async Task SendAsync(ClientWebSocket socket, string text)
     {
         var bytes = Encoding.UTF8.GetBytes(text);
-        await _sendLock.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+        await _sendLock.WaitAsync(_stopping).ConfigureAwait(false);
         try
         {
-            await socket.SendAsync(bytes, WebSocketMessageType.Text, true, _lifetime.Token).ConfigureAwait(false);
+            await socket.SendAsync(bytes, WebSocketMessageType.Text, true, _stopping).ConfigureAwait(false);
         }
         finally
         {
-            _sendLock.Release();
+            try
+            {
+                _sendLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The session shut down while this send was in flight.
+            }
         }
     }
 
@@ -378,7 +445,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         {
             try
             {
-                await Task.Delay(delay, _lifetime.Token).ConfigureAwait(false);
+                await Task.Delay(delay, _stopping).ConfigureAwait(false);
                 await ConnectAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -410,6 +477,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
 
     private void Resolve(Guid chunkId, LiveResult result)
     {
+        _unresolved.Remove(chunkId);
         if (_abandoned.Remove(chunkId)) return;
         if (_waiters.Remove(chunkId, out var waiter))
         {
@@ -419,6 +487,23 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         else
         {
             _results[chunkId] = result;
+            PruneStored();
+        }
+    }
+
+    /// <summary>Results nobody asks for (e.g. the model changed mid-session) must not pile up for the whole meeting.</summary>
+    private void PruneStored()
+    {
+        var cutoff = Environment.TickCount64 - StaleAfterMilliseconds;
+        foreach (var id in _results.Where(r => r.Value.StoredAt < cutoff).Select(r => r.Key).ToList()) _results.Remove(id);
+        foreach (var id in _abandoned.Where(a => a.Value < cutoff).Select(a => a.Key).ToList()) _abandoned.Remove(id);
+        if (_results.Count > MaxStored)
+        {
+            foreach (var id in _results.OrderBy(r => r.Value.StoredAt).Take(_results.Count - MaxStored).Select(r => r.Key).ToList()) _results.Remove(id);
+        }
+        if (_abandoned.Count > MaxStored)
+        {
+            foreach (var id in _abandoned.OrderBy(a => a.Value).Take(_abandoned.Count - MaxStored).Select(a => a.Key).ToList()) _abandoned.Remove(id);
         }
     }
 
@@ -427,7 +512,9 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         lock (_gate)
         {
             if (!_waiters.Remove(chunkId, out var waiter)) return;
-            _abandoned.Add(chunkId);
+            // Nobody waits for it any more; a late result is dropped.
+            if (_unresolved.Remove(chunkId)) _abandoned[chunkId] = Environment.TickCount64;
+            PruneStored();
             waiter.TrySetException(new LiveTranscriptionException(LiveTranscriptionFailure.TimedOut));
         }
     }
@@ -438,6 +525,7 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
         var pending = _awaitingItemId.Concat(_chunkForItem.Values).ToList();
         _awaitingItemId.Clear();
         _chunkForItem.Clear();
+        _chunkForCommitEvent.Clear();
         foreach (var chunkId in pending)
         {
             Resolve(chunkId, new LiveResult(null, new LiveTranscriptionException(LiveTranscriptionFailure.Unavailable)));
@@ -456,6 +544,9 @@ public sealed class RealtimeTranscriptionSession : ILiveAudioSink
 /// <summary>Owns the live transcription connections of the current listening session (one per source).</summary>
 public sealed class LiveTranscriptionHub(ApiKeyProvider keyProvider, Func<OpenAIConfiguration> configuration)
 {
+    /// <summary>How long a connection that is being closed may wait for its last transcripts (the live timeout).</summary>
+    public static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(3);
+
     private readonly object _gate = new();
     private readonly Dictionary<AudioSourceKind, RealtimeTranscriptionSession> _sessions = [];
 
@@ -468,8 +559,46 @@ public sealed class LiveTranscriptionHub(ApiKeyProvider keyProvider, Func<OpenAI
             _sessions.TryGetValue(source, out previous);
             _sessions[source] = session;
         }
-        previous?.Close();
+        // The replaced connection may still owe the transcript of the utterance that just ended.
+        if (previous is not null) _ = CloseWhenSettledAsync(previous);
         return session;
+    }
+
+    /// <summary>Closes the connection of one source right away (its capture failed to start).</summary>
+    public void Close(AudioSourceKind source)
+    {
+        RealtimeTranscriptionSession? session;
+        lock (_gate)
+        {
+            if (!_sessions.Remove(source, out session)) return;
+        }
+        session.Close();
+    }
+
+    /// <summary>
+    /// Closes the current connections once their committed utterances have resolved (bounded by
+    /// <see cref="SettleTimeout"/>), so the last utterance before Stop isn't uploaded a second time.
+    /// </summary>
+    public Task CloseAllWhenSettledAsync()
+    {
+        List<KeyValuePair<AudioSourceKind, RealtimeTranscriptionSession>> closing;
+        lock (_gate) closing = [.. _sessions];
+        return Task.WhenAll(closing.Select(async entry =>
+        {
+            await entry.Value.WaitUntilSettledAsync(SettleTimeout).ConfigureAwait(false);
+            lock (_gate)
+            {
+                // A new session may have replaced it meanwhile; that one stays open.
+                if (_sessions.TryGetValue(entry.Key, out var current) && current == entry.Value) _sessions.Remove(entry.Key);
+            }
+            entry.Value.Close();
+        }));
+    }
+
+    private static async Task CloseWhenSettledAsync(RealtimeTranscriptionSession session)
+    {
+        await session.WaitUntilSettledAsync(SettleTimeout).ConfigureAwait(false);
+        session.Close();
     }
 
     public RealtimeTranscriptionSession? Session(AudioSourceKind source)
