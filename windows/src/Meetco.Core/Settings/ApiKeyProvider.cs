@@ -10,17 +10,26 @@ public interface IApiKeyStore
     void Delete();
 }
 
-/// <summary>Thread-safe, in-memory cache in front of the secure store so the key is read once per launch.</summary>
+/// <summary>
+/// Thread-safe, in-memory cache in front of the secure store so the key is read once per launch.
+/// A failed read is not cached: it is retried after <see cref="RetryInterval"/>, so the app recovers
+/// without a restart and without hammering Credential Manager.
+/// </summary>
 public sealed class ApiKeyProvider
 {
+    public static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(15);
+
     private readonly IApiKeyStore _store;
+    private readonly Func<DateTimeOffset> _now;
     private readonly object _gate = new();
     private string? _cached;
     private bool _loaded;
+    private DateTimeOffset? _retryAfter;
 
-    public ApiKeyProvider(IApiKeyStore store)
+    public ApiKeyProvider(IApiKeyStore store, Func<DateTimeOffset>? now = null)
     {
         _store = store;
+        _now = now ?? (() => DateTimeOffset.UtcNow);
     }
 
     /// <summary>Raised after the key was saved or deleted.</summary>
@@ -31,18 +40,20 @@ public sealed class ApiKeyProvider
     {
         lock (_gate)
         {
-            if (!_loaded)
+            if (!_loaded && (_retryAfter is null || _now() >= _retryAfter))
             {
                 try
                 {
                     _cached = _store.Load();
+                    _loaded = true;
+                    _retryAfter = null;
                 }
                 catch (Exception error)
                 {
                     Log.Error("storage", "Unable to read API key: " + error.Message);
                     _cached = null;
+                    _retryAfter = _now() + RetryInterval;
                 }
-                _loaded = true;
             }
             return _cached;
         }

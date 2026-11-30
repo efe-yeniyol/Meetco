@@ -1,6 +1,6 @@
 namespace Meetco.Core.OpenAI;
 
-public enum OpenAIErrorKind { MissingApiKey, Http, Network, Decoding, EmptyResponse }
+public enum OpenAIErrorKind { MissingApiKey, Http, Network, Decoding, EmptyResponse, Truncated }
 
 /// <summary>Errors from the OpenAI API, with user-facing messages.</summary>
 public sealed class OpenAIException : Exception
@@ -27,6 +27,8 @@ public sealed class OpenAIException : Exception
     public static OpenAIException Network(string message) => new(OpenAIErrorKind.Network, message);
     public static OpenAIException Decoding(string message) => new(OpenAIErrorKind.Decoding, message);
     public static OpenAIException EmptyResponse() => new(OpenAIErrorKind.EmptyResponse, "empty response");
+    /// <summary>The stream ended at the output token limit, so the response is incomplete.</summary>
+    public static OpenAIException Truncated() => new(OpenAIErrorKind.Truncated, "cut off at the length limit");
 
     public bool IsRetryable => Kind switch
     {
@@ -49,6 +51,7 @@ public sealed class OpenAIException : Exception
         OpenAIErrorKind.Http => $"{service} error {Status}: {Detail}",
         OpenAIErrorKind.Network => $"Network error reaching {service}: {Detail}",
         OpenAIErrorKind.Decoding => $"Unexpected response from {service}: {Detail}",
+        OpenAIErrorKind.Truncated => $"The {service} response was cut off at its length limit. Try again or choose a faster model.",
         _ => $"{service} returned an empty response.",
     };
 }

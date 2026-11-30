@@ -163,21 +163,15 @@ final class OpenAIClient: OpenAIClientProtocol {
                     }
                     throw Self.httpError(http, data: data, path: request.url?.path ?? "")
                 }
-                let decoder = JSONDecoder()
+                var parser = ChatStreamParser()
                 for try await line in bytes.lines {
-                    guard line.hasPrefix("data:") else { continue }
-                    let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    if payload == "[DONE]" { return }
-                    guard let chunk = try? decoder.decode(ChatCompletionChunk.self, from: Data(payload.utf8)),
-                          let choice = chunk.choices.first else { continue }
-                    if let refusal = choice.delta.refusal, !refusal.isEmpty {
-                        throw OpenAIError.http(status: 200, message: "Refused: \(refusal)", code: "refusal", retryAfter: nil)
-                    }
-                    if let content = choice.delta.content, !content.isEmpty {
+                    if let content = try parser.consume(line) {
                         yieldedContent = true
                         continuation.yield(content)
                     }
+                    if parser.isComplete { break }
                 }
+                try parser.finish()
                 return
             } catch let error as OpenAIError where error.isRetryable && !yieldedContent && attempt < retryPolicy.maxRetries {
                 attempt += 1
@@ -245,5 +239,53 @@ final class OpenAIClient: OpenAIClientProtocol {
             throw Self.httpError(http, data: data, path: request.url?.path ?? "")
         }
         return data
+    }
+}
+
+// MARK: - Stream parsing
+
+/// Parses the server-sent event lines of an OpenAI-compatible chat stream. Kept free of networking
+/// so truncation and error handling can be tested directly.
+struct ChatStreamParser {
+    /// True once `[DONE]` arrived; later lines are ignored.
+    private(set) var isComplete = false
+    private var finishReason: String?
+    private let decoder = JSONDecoder()
+
+    /// Returns the text delta carried by `line`, if any. Throws for refusals and mid-stream errors.
+    mutating func consume(_ line: String) throws -> String? {
+        guard !isComplete, line.hasPrefix("data:") else { return nil }
+        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload == "[DONE]" {
+            isComplete = true
+            return nil
+        }
+        let data = Data(payload.utf8)
+        guard let chunk = try? decoder.decode(ChatCompletionChunk.self, from: data) else {
+            // DeepSeek, LM Studio and Ollama report failures mid-stream as {"error": {...}}.
+            if let envelope = try? decoder.decode(OpenAIErrorEnvelope.self, from: data) {
+                let body = envelope.error
+                let transient = body.code == "rate_limit_exceeded"
+                    || [body.type, body.code].compactMap { $0?.lowercased() }.contains { $0.contains("overload") || $0.contains("server") }
+                throw OpenAIError.http(status: transient ? 503 : 400, message: body.message ?? "Stream error", code: body.code, retryAfter: nil)
+            }
+            return nil
+        }
+        guard let choice = chunk.choices.first else { return nil }
+        if let refusal = choice.delta.refusal, !refusal.isEmpty {
+            throw OpenAIError.http(status: 200, message: "Refused: \(refusal)", code: "refusal", retryAfter: nil)
+        }
+        if let reason = choice.finishReason { finishReason = reason }
+        guard let content = choice.delta.content, !content.isEmpty else { return nil }
+        return content
+    }
+
+    /// Call when the byte stream ends. Throws if the response stopped at the token limit or the
+    /// connection closed before the server said it was done.
+    func finish() throws {
+        if finishReason == "length" { throw OpenAIError.truncated }
+        guard isComplete || finishReason != nil else {
+            throw OpenAIError.network("The connection closed before the response was complete.")
+        }
     }
 }

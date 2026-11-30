@@ -401,6 +401,10 @@ public sealed class SuggestionEngine : ObservableObject
         }
 
         var budget = kind == SuggestionKind.Recap ? 24_000 : 3_000;
+        // The screenshot goes once, with the next request the user can see. Invisible probes never
+        // carry it, and it is taken now so overlapping or retried requests can't upload it again.
+        var screenContext = probe is null ? PendingScreenContext : null;
+        if (screenContext is not null) PendingScreenContext = null;
         var request = new AssistantRequest
         {
             Kind = kind,
@@ -411,7 +415,7 @@ public sealed class SuggestionEngine : ObservableObject
             Preferences = _settings.AssistantPreferences,
             Model = _settings.AssistantModel,
             Provider = _settings.AssistantProvider,
-            ScreenContext = PendingScreenContext,
+            ScreenContext = screenContext,
             PreviousAnswers = PreviousAnswers(replacing),
             Memory = Memory?.Current,
         };
@@ -427,12 +431,13 @@ public sealed class SuggestionEngine : ObservableObject
         var draftId = replacing?.Id ?? Guid.NewGuid();
         // A probe sends no question hint (the model finds the question itself) but shows the phrase once confirmed.
         var fallbackQuestion = focusQuestion ?? probe?.QuestionText;
-        if (kind.IsSpoken())
+        // A probe doesn't take the live draft here: it claims it in UpdateDraft once the model
+        // confirms a question, and only if no other answer is being written.
+        if (kind.IsSpoken() && probe is null)
         {
             _draftRequestId = requestId;
             // Show the question the moment it is heard, before the first word of the answer arrives.
-            // A probe shows nothing until the model confirms there is a question.
-            if (probe is null && !string.IsNullOrEmpty(focusQuestion))
+            if (!string.IsNullOrEmpty(focusQuestion))
             {
                 Draft = new Suggestion
                 {
@@ -475,7 +480,6 @@ public sealed class SuggestionEngine : ObservableObject
                 partial => UpdateDraft(partial, kind, draftId, requestId, automatic, fallbackQuestion, triggerSegmentId, probe),
                 token);
             token.ThrowIfCancellationRequested();
-            if (usedScreen) PendingScreenContext = null;
             Accept(output, kind, draftId, fallbackQuestion, triggerSegmentId, automatic, replacing, usedScreen);
         }
         catch (OperationCanceledException)
@@ -508,13 +512,16 @@ public sealed class SuggestionEngine : ObservableObject
 
     private void UpdateDraft(AssistantPartial partial, SuggestionKind kind, Guid id, Guid requestId, bool automatic, string? fallbackQuestion, Guid? triggerSegmentId, AutomaticTrigger? probe)
     {
-        if (_draftRequestId != requestId) return;
         // For automatic triggers, only show something once the model confirms there is a question.
         if (automatic && partial.QuestionDetected != true) return;
-        if (probe is not null && _automaticRequest is { Confirmed: false } current && current.Id == requestId)
+        if (probe is not null)
         {
-            ConfirmProbe(probe, kind, requestId);
+            if (_automaticRequest?.Id != requestId) return;
+            if (_automaticRequest is { Confirmed: false }) ConfirmProbe(probe, kind, requestId);
+            // Never take over an answer that is already being written; this one then appears when done.
+            _draftRequestId ??= requestId;
         }
+        if (_draftRequestId != requestId) return;
         var question = string.IsNullOrEmpty(partial.Question) ? fallbackQuestion : partial.Question;
         if (Draft is null) SelectedSuggestionId = null;
         Draft = new Suggestion

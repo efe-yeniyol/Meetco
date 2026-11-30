@@ -6,6 +6,8 @@ enum OpenAIError: LocalizedError, Sendable, Equatable {
     case network(String)
     case decoding(String)
     case emptyResponse
+    /// The stream ended at the output token limit, so the response is incomplete.
+    case truncated
 
     var isRetryable: Bool {
         switch self {
@@ -52,6 +54,8 @@ enum OpenAIError: LocalizedError, Sendable, Equatable {
             return "Unexpected response from \(service): \(message)"
         case .emptyResponse:
             return "\(service) returned an empty response."
+        case .truncated:
+            return "The \(service) response was cut off at its length limit. Try again or choose a faster model."
         }
     }
 }
