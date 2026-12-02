@@ -24,6 +24,8 @@ final class AppState {
     var isCompact: Bool
     /// The tools sidebar is hidden by default to keep the panel focused on question → answer.
     var showsSidebar = false
+    /// False when the layout puts the toolbar's controls inside the panel (set by `WindowCoordinator`).
+    var usesControlBar = true
 
     init(settings: SettingsStore) {
         isCompact = settings.defaultPanelSize == .compact
@@ -41,7 +43,7 @@ final class AppState {
     }
 
     func toggleEverything() {
-        let visible = isControlBarVisible || isPanelVisible
+        let visible = (usesControlBar && isControlBarVisible) || isPanelVisible
         isControlBarVisible = !visible
         isPanelVisible = !visible
     }

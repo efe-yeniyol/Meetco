@@ -25,6 +25,8 @@ enum SettingsKeys {
     static let appearance = "settings.appearance"
     static let glassTint = "settings.glassTint"
     static let defaultPanelSize = "settings.defaultPanelSize"
+    static let panelLayout = "settings.panelLayout"
+    static let dockEdge = "settings.dockEdge"
     static let alwaysOnTop = "settings.alwaysOnTop"
     static let showOnAllSpaces = "settings.showOnAllSpaces"
     static let hideFromScreenSharing = "settings.hideFromScreenSharing"
@@ -71,6 +73,8 @@ final class SettingsStore {
     var appearance: AppearanceMode { didSet { save(appearance, SettingsKeys.appearance) } }
     var glassTint: GlassTint { didSet { save(glassTint, SettingsKeys.glassTint) } }
     var defaultPanelSize: PanelSize { didSet { save(defaultPanelSize, SettingsKeys.defaultPanelSize) } }
+    var panelLayout: PanelLayout { didSet { save(panelLayout, SettingsKeys.panelLayout) } }
+    var dockEdge: DockEdge { didSet { save(dockEdge, SettingsKeys.dockEdge) } }
     var alwaysOnTop: Bool { didSet { defaults.set(alwaysOnTop, forKey: SettingsKeys.alwaysOnTop) } }
     var showOnAllSpaces: Bool { didSet { defaults.set(showOnAllSpaces, forKey: SettingsKeys.showOnAllSpaces) } }
     var hideFromScreenSharing: Bool { didSet { defaults.set(hideFromScreenSharing, forKey: SettingsKeys.hideFromScreenSharing) } }
@@ -111,6 +115,8 @@ final class SettingsStore {
         appearance = Self.load(defaults, SettingsKeys.appearance, .dark)
         glassTint = Self.load(defaults, SettingsKeys.glassTint, .neutral)
         defaultPanelSize = Self.load(defaults, SettingsKeys.defaultPanelSize, .expanded)
+        panelLayout = Self.load(defaults, SettingsKeys.panelLayout, .separate)
+        dockEdge = Self.load(defaults, SettingsKeys.dockEdge, .right)
         alwaysOnTop = defaults.object(forKey: SettingsKeys.alwaysOnTop) as? Bool ?? true
         showOnAllSpaces = defaults.object(forKey: SettingsKeys.showOnAllSpaces) as? Bool ?? true
         hideFromScreenSharing = defaults.object(forKey: SettingsKeys.hideFromScreenSharing) as? Bool ?? false

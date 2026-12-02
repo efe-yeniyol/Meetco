@@ -73,6 +73,49 @@ enum GlassTint: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// How the toolbar and the answer panel are arranged on screen.
+enum PanelLayout: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Floating toolbar and a separate panel, each placed independently.
+    case separate
+    /// One window: the toolbar's controls live in the panel's header.
+    case unified
+    /// The toolbar with the panel attached right below it; they move as one.
+    case stacked
+    /// One full-height panel docked to the left or right edge of the screen.
+    case docked
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .separate: "Separate"
+        case .unified: "Single Panel"
+        case .stacked: "Stacked"
+        case .docked: "Docked"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .separate: "Toolbar and panel float on their own. Place each wherever you like."
+        case .unified: "Everything in one window, controls in the header. The cleanest setup."
+        case .stacked: "Panel hangs right under the toolbar. Drag either one and both follow."
+        case .docked: "Full-height panel pinned to the screen edge, next to your meeting."
+        }
+    }
+
+    /// Whether the separate floating toolbar is shown.
+    var usesControlBar: Bool { self == .separate || self == .stacked }
+}
+
+/// Screen edge the docked panel is pinned to.
+enum DockEdge: String, CaseIterable, Identifiable, Codable, Sendable {
+    case left, right
+
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+}
+
 enum PanelSize: String, CaseIterable, Identifiable, Codable, Sendable {
     case compact, expanded
 
