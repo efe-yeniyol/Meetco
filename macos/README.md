@@ -26,10 +26,24 @@ third-party dependencies. For an overview of Meetco and download links, see the
 
 1. Download **[Meetco-macOS.dmg](https://github.com/efe-yeniyol/Meetco/releases/latest/download/Meetco-macOS.dmg)** (universal: Apple silicon and Intel).
 2. Open it and drag **Meetco** onto **Applications**.
-3. Release builds are not notarized yet, so macOS blocks the first launch. Open Meetco once, then go to
+3. Open Meetco. From v1.1.0 release builds are signed with Developer ID and notarized, so Gatekeeper opens them
+   without a warning. Releases before that are not: open Meetco once, then go to
    **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 
-Building from source (below) avoids this step and keeps permissions stable across your own rebuilds.
+## Releasing a notarized build
+
+`.github/workflows/release.yml` signs and notarizes the macOS app when these repository secrets are set
+(otherwise it falls back to an ad-hoc signed build and says so in the release notes):
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERTIFICATE_P12` | Developer ID Application certificate with its private key, exported as .p12, base64 encoded |
+| `MACOS_CERTIFICATE_PASSWORD` | Password of that .p12 |
+| `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | App Store Connect API key (Developer role) for `notarytool` |
+| or `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` | Apple ID, app-specific password and team ID instead of an API key |
+
+Locally: `MEETCO_SIGN_IDENTITY="Developer ID Application: …" make dmg`, then `make notarize` with the same
+credentials as environment variables, or `NOTARY_PROFILE` from `xcrun notarytool store-credentials`.
 
 ## Build from source
 

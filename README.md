@@ -54,11 +54,13 @@ or a free local model via Ollama or LM Studio. See [Models](#models).
 
 **macOS**
 1. Open **Meetco-macOS.dmg** and drag **Meetco** onto the **Applications** folder.
-2. Open Meetco from Applications. macOS will say it can't verify the developer, because the app is not notarized yet.
-3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+2. Open Meetco from Applications. From v1.1.0 the app is signed and notarized by Apple, so it opens right away.
 
 <details>
-<summary>Prefer the terminal?</summary>
+<summary>macOS says it can't verify the developer? (v1.0.x)</summary>
+
+Releases before v1.1.0 are not notarized. Open Meetco once, then go to **System Settings → Privacy & Security**,
+scroll down and click **Open Anyway**. You only do this once. Or, in the terminal:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Meetco.app
