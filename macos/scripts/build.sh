@@ -21,7 +21,7 @@ IDENTITY="${MEETCO_SIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" && -s "$IDENTITY_FILE" ]]; then
   IDENTITY="$(head -n 1 "$IDENTITY_FILE")"
   # Forget it if the certificate is no longer in the keychain.
-  if [[ "$IDENTITY" != "-" ]] && ! security find-identity -v -p codesigning | grep -q "$IDENTITY"; then
+  if [[ "$IDENTITY" != "-" ]] && [[ "$(security find-identity -v -p codesigning)" != *"$IDENTITY"* ]]; then
     IDENTITY=""
   fi
 fi
