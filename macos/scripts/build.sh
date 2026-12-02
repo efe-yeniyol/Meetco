@@ -38,7 +38,12 @@ if [[ "$IDENTITY" == "-" ]]; then
 else
   NAME="$(security find-identity -v -p codesigning | grep "$IDENTITY" | sed -n 's/.*"\(.*\)"/\1/p' | head -n 1)"
   echo "🔏 Signing with: ${NAME:-$IDENTITY}"
-  SIGN_ARGS=(CODE_SIGN_IDENTITY="$IDENTITY" CODE_SIGN_STYLE=Manual OTHER_CODE_SIGN_FLAGS=--timestamp=none)
+  if [[ "$NAME" == "Developer ID Application:"* ]]; then
+    # Distribution build: notarization needs a secure timestamp and hardened runtime.
+    SIGN_ARGS=(CODE_SIGN_IDENTITY="$IDENTITY" CODE_SIGN_STYLE=Manual "OTHER_CODE_SIGN_FLAGS=--timestamp --options=runtime" CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
+  else
+    SIGN_ARGS=(CODE_SIGN_IDENTITY="$IDENTITY" CODE_SIGN_STYLE=Manual OTHER_CODE_SIGN_FLAGS=--timestamp=none)
+  fi
 fi
 
 # Optional: stamp a release version, e.g. MEETCO_VERSION=1.2.0 (set by the release workflow).

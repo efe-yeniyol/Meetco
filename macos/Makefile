@@ -1,4 +1,4 @@
-.PHONY: build debug run install test clean icon open dmg
+.PHONY: build debug run install test clean icon open dmg notarize
 
 build:            ## Build Meetco.app (Release) into ./build
 	scripts/build.sh Release
@@ -12,6 +12,9 @@ run:              ## Build and launch Meetco
 dmg:              ## Build Release and package build/Meetco-macOS.dmg
 	scripts/build.sh Release
 	scripts/make-dmg.sh
+
+notarize:         ## Sign, notarize and staple build/Meetco-macOS.dmg (needs Developer ID + credentials)
+	scripts/notarize.sh
 
 install:          ## Build and install to /Applications
 	scripts/install.sh
