@@ -20,10 +20,14 @@ IDENTITY="${MEETCO_SIGN_IDENTITY:?Set MEETCO_SIGN_IDENTITY to a Developer ID App
 
 # The app inside must already carry a Developer ID signature with hardened runtime and a timestamp.
 codesign --verify --deep --strict "$APP"
-codesign -dvv "$APP" 2>&1 | grep -q "Authority=Developer ID Application" \
-  || { echo "❌ $APP is not signed with a Developer ID Application certificate." >&2; exit 1; }
-codesign -dvv "$APP" 2>&1 | grep -q "flags=.*runtime" \
-  || { echo "❌ $APP is not signed with hardened runtime." >&2; exit 1; }
+# Read the details once: piping codesign straight into `grep -q` can fail under pipefail
+# (grep exits early, codesign gets SIGPIPE), which reported a valid signature as missing on CI.
+SIGNATURE="$(codesign -dvv "$APP" 2>&1)"
+signature_summary() { grep -E "^(Authority|TeamIdentifier|Timestamp|CodeDirectory)" <<<"$SIGNATURE" >&2 || true; }
+grep -q "Authority=Developer ID Application" <<<"$SIGNATURE" \
+  || { echo "❌ $APP is not signed with a Developer ID Application certificate:" >&2; signature_summary; exit 1; }
+grep -q "flags=.*runtime" <<<"$SIGNATURE" \
+  || { echo "❌ $APP is not signed with hardened runtime:" >&2; signature_summary; exit 1; }
 
 codesign --force --sign "$IDENTITY" --timestamp "$DMG"
 
